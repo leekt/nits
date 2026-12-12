@@ -2,6 +2,7 @@
 //   nits                     list monitors + brightness/contrast/volume/input
 //   nits get <feature>       e.g. nits get brightness
 //   nits set <feature> <v>   e.g. nits set brightness 40 | nits set input usbc | nits set 0xd6 4
+//   nits list                monitor indexes and names only
 //   nits caps                raw capabilities string (what the monitor says it supports)
 //   nits -d <n> ...          only monitor n (index from `nits`)
 use ddc_hi::{Ddc, Display};
@@ -37,6 +38,7 @@ fn run(args: &[String]) -> Result<(), String> {
     };
     let mut displays: Vec<_> = Display::enumerate().into_iter().enumerate()
         .filter(|(i, _)| only.map_or(true, |o| o == *i)).collect();
+    if let (Some(o), true) = (only, displays.is_empty()) { return Err(format!("no monitor {o} (see `nits list`)")); }
     if displays.is_empty() { return Err("no DDC/CI monitors found (is DDC/CI enabled in the monitor's OSD menu?)".into()); }
 
     for (i, d) in &mut displays {
@@ -55,6 +57,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
                 Ok(())
             }
+            [cmd] if cmd == "list" => { println!("[{i}] {name}"); Ok(()) }
             [cmd] if cmd == "caps" => h.capabilities_string()
                 .map(|c| println!("[{i}] {name}\n{}", String::from_utf8_lossy(&c))),
             [cmd, f] if cmd == "get" => h.get_vcp_feature(feature(f)?)

@@ -27,8 +27,8 @@ func run(_ args: [String]) -> String? {
 }
 
 // "[0] DELL U2725QE: 15 / 100" -> (15, 100)
-func get(_ feature: String) -> (Int, Int)? {
-    guard let tail = run(["get", feature])?.split(separator: ":").last else { return nil }
+func get(_ display: Int, _ feature: String) -> (Int, Int)? {
+    guard let tail = run(["-d", String(display), "get", feature])?.split(separator: ":").last else { return nil }
     let n = tail.split(separator: "/").compactMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
     return n.count == 2 ? (n[0], n[1]) : nil
 }
@@ -36,7 +36,8 @@ func get(_ feature: String) -> (Int, Int)? {
 final class Monitor: ObservableObject {
     @Published var value: [String: Int] = [:]
     @Published var max: [String: Int] = [:]
-    @Published var name = "Loading…"
+    @Published var displays: [(index: Int, name: String)] = []
+    @Published var selected = 0
 
     static let features = ["brightness", "contrast", "sharpness", "red", "green", "blue", "preset", "mode",
                            "autobright", "input", "language", "firmware", "refresh"]
@@ -44,18 +45,34 @@ final class Monitor: ObservableObject {
     init() { load() }
 
     func load() {
+        let wanted = selected
         ddc.async {
+            // "[1] LG HDR 4K" -> (1, "LG HDR 4K")
+            let displays = (run(["list"]) ?? "").split(separator: "\n").compactMap { line -> (index: Int, name: String)? in
+                guard let close = line.firstIndex(of: "]"), let i = Int(line.dropFirst().prefix(upTo: close)) else { return nil }
+                return (i, String(line[line.index(close, offsetBy: 2)...]))
+            }
+            // Keep the chosen monitor if it's still connected, else fall back to the first one.
+            let sel = displays.contains { $0.index == wanted } ? wanted : displays.first?.index ?? 0
             var v: [String: Int] = [:], m: [String: Int] = [:]
-            for f in Self.features { if let (x, mx) = get(f) { v[f] = x; m[f] = mx } }
+            for f in Self.features { if let (x, mx) = get(sel, f) { v[f] = x; m[f] = mx } }
             v["input"] = v["input"].map { $0 & 0xFF } // Dell mirrors the code in both bytes (0x1919)
-            let name = run([])?.split(separator: "\n").first.map { String($0.dropFirst(4)) } ?? "No monitor found"
-            DispatchQueue.main.async { self.value = v; self.max = m; self.name = name }
+            DispatchQueue.main.async {
+                self.displays = displays; self.selected = sel; self.value = v; self.max = m
+            }
         }
+    }
+
+    func select(_ display: Int) {
+        selected = display
+        value = [:]
+        load()
     }
 
     func set(_ feature: String, _ v: Int, reload: Bool = false) {
         value[feature] = v
-        ddc.async { run(["set", feature, String(v)]) }
+        let d = String(selected)
+        ddc.async { run(["-d", d, "set", feature, String(v)]) }
         if reload { load() }
     }
 }
@@ -100,7 +117,13 @@ struct Panel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(m.name).font(.headline)
+            if m.displays.count > 1 {
+                Picker("Monitor", selection: Binding(get: { m.selected }, set: { m.select($0) })) {
+                    ForEach(m.displays, id: \.index) { Text($0.name).tag($0.index) }
+                }
+            } else {
+                Text(m.displays.first?.name ?? "No monitor found").font(.headline)
+            }
 
             slider("Brightness", "brightness")
             slider("Contrast", "contrast")
