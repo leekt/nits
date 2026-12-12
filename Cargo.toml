@@ -1,0 +1,9 @@
+[package]
+name = "nits"
+version = "0.1.0"
+license = "MIT"
+description = "Control your monitor from the Mac menu bar over DDC/CI"
+edition = "2024"
+
+[dependencies]
+ddc-hi = "0.4.1"
