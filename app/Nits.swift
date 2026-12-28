@@ -1,64 +1,214 @@
-// Nits menu-bar app. Drives the `nits` CLI (bundled next to this binary, or on PATH).
+// Nits: control your monitor over DDC/CI. No arguments: menu-bar app. With arguments: CLI (see `usage`).
 // Build: ./build-app.sh
+import IOKit
 import ServiceManagement
 import SwiftUI
 
-let cli: String = {
-    let here = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().path
-    let home = FileManager.default.homeDirectoryForCurrentUser.path
-    let candidates = ["\(here)/../Resources/nits", "\(home)/.cargo/bin/nits", "/opt/homebrew/bin/nits", "/usr/local/bin/nits"]
-    return candidates.first { FileManager.default.isExecutableFile(atPath: $0) } ?? candidates[0]
-}()
+// MARK: DDC/CI
+
+// ponytail: Apple Silicon only. These IOKit calls are private, so they're looked up by name; Intel needs IOI2CRequest.
+private func sym<T>(_ name: String) -> T {
+    unsafeBitCast(dlsym(UnsafeMutableRawPointer(bitPattern: -2), name), to: T.self) // -2 = RTLD_DEFAULT
+}
+private typealias I2C = @convention(c) (CFTypeRef, UInt32, UInt32, UnsafeMutableRawPointer, UInt32) -> IOReturn
+private let avCreate: @convention(c) (CFAllocator?, io_service_t) -> Unmanaged<CFTypeRef>? = sym("IOAVServiceCreateWithService")
+private let avWrite: I2C = sym("IOAVServiceWriteI2C")
+private let avRead: I2C = sym("IOAVServiceReadI2C")
+
+/// A DDC/CI request as it goes on the wire after the 0x51 sub-address: length, payload, checksum.
+func frame(_ payload: [UInt8]) -> [UInt8] {
+    let p = [0x80 | UInt8(payload.count)] + payload
+    return p + [p.reduce(0x6E ^ 0x51, ^)]
+}
+
+struct Display {
+    let index: Int
+    let name: String
+    let av: CFTypeRef
+
+    /// External monitors, in IO registry order. A monitor's name sits on its framebuffer node, which comes
+    /// before its DCPAVServiceProxy (the I2C port) in the registry walk.
+    static func all() -> [Display] {
+        var it: io_iterator_t = 0
+        guard IORegistryCreateIterator(kIOMainPortDefault, kIOServicePlane, IOOptionBits(kIORegistryIterateRecursively), &it)
+            == KERN_SUCCESS else { return [] }
+        defer { IOObjectRelease(it) }
+        var out: [Display] = [], name = "Monitor"
+        while case let e = IOIteratorNext(it), e != 0 {
+            defer { IOObjectRelease(e) }
+            func prop(_ key: String) -> Any? {
+                IORegistryEntryCreateCFProperty(e, key as CFString, nil, 0)?.takeRetainedValue()
+            }
+            if let product = (prop("DisplayAttributes") as? [String: Any])?["ProductAttributes"] as? [String: Any],
+               let n = product["ProductName"] as? String { name = n }
+            var cls = [CChar](repeating: 0, count: 128)
+            IOObjectGetClass(e, &cls)
+            if String(cString: cls) == "DCPAVServiceProxy", prop("Location") as? String == "External",
+               let av = avCreate(nil, e)?.takeRetainedValue() {
+                out.append(Display(index: out.count, name: name, av: av))
+            }
+        }
+        return out
+    }
+
+    /// One DDC/CI exchange. Returns the reply's payload (up to `reply` bytes, checksum verified), [] if no
+    /// reply is wanted, nil on failure. Retries, because the bus drops and garbles packets.
+    func ddc(_ payload: [UInt8], reply: Int = 0) -> [UInt8]? {
+        var packet = frame(payload)
+        for _ in 0..<5 {
+            usleep(50_000) // monitors need a pause between commands
+            guard avWrite(av, 0x37, 0x51, &packet, UInt32(packet.count)) == KERN_SUCCESS else { continue }
+            if reply == 0 { return [] }
+            usleep(50_000)
+            var r = [UInt8](repeating: 0, count: reply + 3) // source address, length, payload, checksum
+            guard avRead(av, 0x37, 0, &r, UInt32(r.count)) == KERN_SUCCESS else { continue }
+            let n = Int(r[1] & 0x7F)
+            // n == 0 is the monitor's "not ready" null message: ask again.
+            if r[1] & 0x80 != 0, 1...reply ~= n, r[..<(n + 2)].reduce(0x50, ^) == r[n + 2] { return Array(r[2..<(n + 2)]) }
+        }
+        return nil
+    }
+
+    func get(_ code: UInt8) -> (value: Int, max: Int)? {
+        guard let r = ddc([0x01, code], reply: 8), r.count == 8, r[0] == 0x02, r[1] == 0, r[2] == code else { return nil }
+        return (Int(r[6]) << 8 | Int(r[7]), Int(r[4]) << 8 | Int(r[5]))
+    }
+
+    @discardableResult
+    func set(_ code: UInt8, _ value: Int) -> Bool {
+        ddc([0x03, code, UInt8(value >> 8 & 0xFF), UInt8(value & 0xFF)]) != nil
+    }
+
+    /// The capabilities string, which the monitor hands out 32 bytes at a time.
+    func capabilities() -> String? {
+        var out: [UInt8] = []
+        while true {
+            let hi = UInt8(out.count >> 8), lo = UInt8(out.count & 0xFF)
+            guard let r = ddc([0xF3, hi, lo], reply: 35), r.count >= 3, r[0] == 0xE3, r[1] == hi, r[2] == lo else { return nil }
+            if r.count == 3 { break }
+            out += r[3...]
+        }
+        return String(decoding: out.prefix { $0 != 0 }, as: UTF8.self)
+    }
+}
+
+let features: [(name: String, code: UInt8)] = [
+    ("brightness", 0x10), ("contrast", 0x12), ("input", 0x60), ("sharpness", 0x87),
+    ("red", 0x16), ("green", 0x18), ("blue", 0x1A), ("preset", 0x14), ("mode", 0xDC),
+    ("autobright", 0x66), ("language", 0xCC), ("power", 0xD6), ("firmware", 0xC9), ("refresh", 0xAE),
+    ("reset", 0x04), ("reset-picture", 0x05), ("reset-color", 0x08),
+]
+// ponytail: U2725QE input codes, from its capabilities string (`nits caps`, vcp 60).
+let inputs = ["tb": 0x19, "usbc": 0x19, "dp": 0x0F, "hdmi": 0x11]
+
+func num(_ s: String) -> Int? { s.hasPrefix("0x") ? Int(s.dropFirst(2), radix: 16) : Int(s) }
+
+func feature(_ s: String) -> UInt8? {
+    features.first { $0.name == s }?.code ?? num(s).flatMap { UInt8(exactly: $0) }
+}
+
+func value(_ code: UInt8, _ s: String) -> Int? {
+    (code == 0x60 ? inputs[s] : nil) ?? num(s).flatMap { 0...0xFFFF ~= $0 ? $0 : nil }
+}
+
+// MARK: CLI
+
+let usage = """
+    usage: nits [-d n] status | list | caps | get <feature> | set <feature> <value>
+           nits login on|off      start the menu-bar app at login
+    features: \(features.map(\.name).joined(separator: " ")), or a VCP code like 0x87
+    """
+
+/// Runs one CLI command. Returns an error message, or nil on success.
+func cli(_ args: [String]) -> String? {
+    var args = args, only: Int?
+    if args.first == "-d" {
+        guard args.count > 1, let n = Int(args[1]) else { return "bad -d index" }
+        only = n
+        args.removeFirst(2)
+    }
+    switch (args.first, args.count) {
+    case ("selftest", 1):
+        precondition(frame([0x01, 0x10]) == [0x82, 0x01, 0x10, 0xAC]) // the DDC/CI spec's "get brightness" packet
+        precondition(feature("brightness") == 0x10 && feature("0xd6") == 0xD6)
+        precondition(feature("nope") == nil && feature("0x1ff") == nil)
+        precondition(value(0x60, "usbc") == 0x19 && value(0x10, "40") == 40)
+        precondition(value(0x10, "usbc") == nil && value(0x10, "-1") == nil)
+        print("ok")
+        return nil
+    case ("login", 2) where args[1] == "on" || args[1] == "off":
+        do { try args[1] == "on" ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister() }
+        catch { return "login \(args[1]): \(error.localizedDescription)" }
+        return nil
+    case ("status", 1), ("list", 1), ("caps", 1), ("get", 2), ("set", 3): break
+    default: return usage
+    }
+
+    let displays = Display.all().filter { only == nil || $0.index == only }
+    if displays.isEmpty {
+        return only.map { "no monitor \($0) (see `nits list`)" }
+            ?? "no DDC/CI monitors found (is DDC/CI enabled in the monitor's on-screen menu?)"
+    }
+    for d in displays {
+        let tag = "[\(d.index)] \(d.name)"
+        switch args[0] {
+        case "status":
+            print(tag)
+            for f in features.prefix(3) {
+                let label = "    " + f.name.padding(toLength: 11, withPad: " ", startingAt: 0)
+                // ponytail: Dell mirrors the input code in both bytes (0x1919), so show the low byte.
+                switch d.get(f.code) {
+                case let v? where f.code == 0x60: print(label + String(format: "0x%02X", v.value & 0xFF))
+                case let v?: print(label + "\(v.value) / \(v.max)")
+                case nil: print(label + "error: no reply")
+                }
+            }
+        case "list": print(tag)
+        case "caps":
+            guard let c = d.capabilities() else { return "\(tag): no reply" }
+            print("\(tag)\n\(c)")
+        case "get":
+            guard let code = feature(args[1]) else { return "unknown feature '\(args[1])'\n\(usage)" }
+            guard let v = d.get(code) else { return "\(tag): no reply" }
+            print("\(tag): \(v.value) / \(v.max)")
+        default: // set
+            guard let code = feature(args[1]) else { return "unknown feature '\(args[1])'\n\(usage)" }
+            guard let v = value(code, args[2]) else { return "bad value '\(args[2])'" }
+            guard d.set(code, v) else { return "\(tag): write failed" }
+        }
+    }
+    return nil
+}
+
+// MARK: Menu-bar app
 
 // ponytail: one serial queue so the slow DDC bus never sees two commands at once.
-let ddc = DispatchQueue(label: "ddc")
-
-@discardableResult
-func run(_ args: [String]) -> String? {
-    let p = Process(), out = Pipe()
-    p.executableURL = URL(fileURLWithPath: cli)
-    p.arguments = args
-    p.standardOutput = out
-    p.standardError = FileHandle.nullDevice
-    guard (try? p.run()) != nil else { return nil }
-    let data = out.fileHandleForReading.readDataToEndOfFile()
-    p.waitUntilExit()
-    return p.terminationStatus == 0 ? String(decoding: data, as: UTF8.self) : nil
-}
-
-// "[0] DELL U2725QE: 15 / 100" -> (15, 100)
-func get(_ display: Int, _ feature: String) -> (Int, Int)? {
-    guard let tail = run(["-d", String(display), "get", feature])?.split(separator: ":").last else { return nil }
-    let n = tail.split(separator: "/").compactMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-    return n.count == 2 ? (n[0], n[1]) : nil
-}
+let bus = DispatchQueue(label: "ddc")
 
 final class Monitor: ObservableObject {
     @Published var value: [String: Int] = [:]
     @Published var max: [String: Int] = [:]
-    @Published var displays: [(index: Int, name: String)] = []
+    @Published var displays: [Display] = []
     @Published var selected = 0
 
-    static let features = ["brightness", "contrast", "sharpness", "red", "green", "blue", "preset", "mode",
-                           "autobright", "input", "language", "firmware", "refresh"]
+    static let shown = ["brightness", "contrast", "sharpness", "red", "green", "blue", "preset", "mode",
+                        "autobright", "input", "language", "firmware", "refresh"]
 
     init() { load() }
 
     func load() {
         let wanted = selected
-        ddc.async {
-            // "[1] LG HDR 4K" -> (1, "LG HDR 4K")
-            let displays = (run(["list"]) ?? "").split(separator: "\n").compactMap { line -> (index: Int, name: String)? in
-                guard let close = line.firstIndex(of: "]"), let i = Int(line.dropFirst().prefix(upTo: close)) else { return nil }
-                return (i, String(line[line.index(close, offsetBy: 2)...]))
-            }
+        bus.async {
+            let displays = Display.all()
             // Keep the chosen monitor if it's still connected, else fall back to the first one.
-            let sel = displays.contains { $0.index == wanted } ? wanted : displays.first?.index ?? 0
+            let d = displays.first { $0.index == wanted } ?? displays.first
             var v: [String: Int] = [:], m: [String: Int] = [:]
-            for f in Self.features { if let (x, mx) = get(sel, f) { v[f] = x; m[f] = mx } }
+            if let d {
+                for f in Self.shown { if let code = feature(f), let r = d.get(code) { v[f] = r.value; m[f] = r.max } }
+            }
             v["input"] = v["input"].map { $0 & 0xFF } // Dell mirrors the code in both bytes (0x1919)
             DispatchQueue.main.async {
-                self.displays = displays; self.selected = sel; self.value = v; self.max = m
+                self.displays = displays; self.selected = d?.index ?? 0; self.value = v; self.max = m
             }
         }
     }
@@ -69,10 +219,11 @@ final class Monitor: ObservableObject {
         load()
     }
 
-    func set(_ feature: String, _ v: Int, reload: Bool = false) {
-        value[feature] = v
-        let d = String(selected)
-        ddc.async { run(["-d", d, "set", feature, String(v)]) }
+    func set(_ f: String, _ v: Int, reload: Bool = false) {
+        value[f] = v
+        if let d = displays.first(where: { $0.index == selected }), let code = feature(f) {
+            bus.async { d.set(code, v) }
+        }
         if reload { load() }
     }
 }
@@ -95,7 +246,7 @@ struct Panel: View {
     func picker(_ title: String, _ f: String, _ options: [(String, Int)]) -> some View {
         let known = options.contains { $0.1 == m.value[f] }
         return Picker(title, selection: Binding(get: { known ? m.value[f]! : -1 }, set: { m.set(f, $0) })) {
-            if !known { Text("–").tag(-1) } // DDC reads are flaky on some Macs: show unknown, don't guess
+            if !known { Text("–").tag(-1) } // DDC reads can fail: show unknown, don't guess
             ForEach(options.indices, id: \.self) { Text(options[$0].0).tag(options[$0].1) }
         }
     }
@@ -173,9 +324,20 @@ struct Panel: View {
     }
 }
 
-@main
 struct NitsApp: App {
     var body: some Scene {
         MenuBarExtra("Nits", systemImage: "sun.max") { Panel() }.menuBarExtraStyle(.window)
+    }
+}
+
+@main
+enum Main {
+    static func main() {
+        let args = Array(CommandLine.arguments.dropFirst())
+        if args.isEmpty { return NitsApp.main() }
+        if let error = cli(args) {
+            FileHandle.standardError.write(Data("nits: \(error)\n".utf8))
+            exit(1)
+        }
     }
 }

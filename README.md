@@ -16,24 +16,29 @@ Apple Silicon only for now.
 ## Build from source
 
 ```sh
-./build-app.sh            # needs Rust (cargo) and Xcode command line tools (swiftc)
-                          # makes Nits.app and dist/Nits-<version>.dmg
+./build-app.sh            # needs only Xcode command line tools (swiftc)
+                          # makes build/Nits.app and build/Nits-<version>.dmg
+./build-app.sh install    # also copies it to ~/Applications, starts it, and sets it to launch at login
 ```
 
-Turn on **Launch at login** in the menu to start it with your Mac.
+**Launch at login** in the menu turns starting with your Mac on or off.
 
 ## CLI
 
-```sh
-cargo install --path .
+The app's binary is also the command line tool: run it with arguments.
 
-nits                          # list monitors: brightness, contrast, input
+```sh
+ln -s ~/Applications/Nits.app/Contents/MacOS/Nits /usr/local/bin/nits   # or anywhere on your PATH
+
+nits status                   # monitors: brightness, contrast, input
+nits list                     # monitor indexes and names
 nits caps                     # what your monitor says it supports
 nits get brightness
 nits set brightness 40
 nits set input hdmi           # usbc | tb | dp | hdmi, or a raw code
 nits -d 1 set contrast 60     # only monitor 1
 nits set 0x87 50              # any raw VCP code
+nits login on                 # launch the menu-bar app at login (or: off)
 ```
 
 | Feature | Name | Values |
@@ -53,7 +58,7 @@ Value tables are for the Dell U2725QE. Other monitors may use different codes: c
 
 ## Known issues
 
-- Some DDC reads return garbage on Apple Silicon. The app shows `–` for those; setting still works.
+- DDC reads are sometimes garbled or refused. They are checked and retried; the app shows `–` if a read still fails.
 - The monitor isn't polled, so changes made with its own buttons show after **Refresh**.
 
 ## License
